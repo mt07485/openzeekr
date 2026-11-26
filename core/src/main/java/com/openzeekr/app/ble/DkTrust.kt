@@ -164,6 +164,8 @@ FQ==
     interface VehicleCertPinStore {
         fun get(vin: String): String?
         fun put(vin: String, fingerprint: String)
+        fun getCertificate(vin: String): ByteArray? = null
+        fun putCertificate(vin: String, der: ByteArray) {}
         /** Forget this car's pin (fresh provision for [vin]: a re-issued cert or ECU swap must re-pin). */
         fun remove(vin: String)
         /** Forget every pin (key removed / identity wiped). */

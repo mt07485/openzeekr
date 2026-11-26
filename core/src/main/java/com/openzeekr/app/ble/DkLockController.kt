@@ -27,12 +27,13 @@ class DkLockController(
     suspend fun lock(): Boolean = actuate(DkOpcodes.CTRL_LOCK, "LOCK")
 
     /**
-     * Send a 0x0110 control and WAIT for the car's confirmation (0x0111/0x0112), so a stale session
+     * Send a 0x0110 control and WAIT for the car's acceptance receipt (0x0111), so a stale session
      * that silently swallows the frame is reported as a failure instead of a phantom success (the old
      * fire-and-forget [DkSession.sendFrame] returned true on the GATT write alone). On a non-confirmed,
      * non-rejected result (NO_RESPONSE / WRITE_FAILED = the car timed out its session while the link
      * stayed up) we do automatically what the user otherwise does by hand - refresh the session and
      * retry once. A REJECTED result is a real car-side "no" and is not retried.
+     * A true return means accepted; physical completion requires separate vehicle-state confirmation.
      */
     private suspend fun actuate(ctrl: Byte, label: String): Boolean {
         Logx.d("lock", "$label requested")
@@ -74,7 +75,7 @@ class DkLockController(
     }
 
     private companion object {
-        /** Wait for the car's 0x0111/0x0112 confirmation before reporting success. */
+        /** Wait for the car's 0x0111 acceptance receipt before reporting success. */
         const val ACK_TIMEOUT_MS = 3_000L
     }
 }

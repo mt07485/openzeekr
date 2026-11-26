@@ -33,6 +33,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
+import com.openzeekr.app.ble.DkWireProfile
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -132,7 +133,8 @@ fun SetupScreen(
     val connected = sessionReady || bleState == DkBleManager.State.CONNECTED
     val connecting = bleState == DkBleManager.State.CONNECTING || bleState == DkBleManager.State.SCANNING
     val (statusText, statusColor) = when {
-        connected -> context.getString(R.string.setup_status_connected) to Brand.good
+        sessionReady -> context.getString(R.string.setup_status_connected) to Brand.good
+        connected -> context.getString(R.string.setup_status_authenticating) to Brand.energy
         connecting -> context.getString(R.string.setup_status_connecting) to Brand.accent
         bleState == DkBleManager.State.ERROR -> (ble.lastError?.let { context.getString(R.string.setup_status_error, it) } ?: context.getString(R.string.setup_status_error_generic)) to Brand.crit
         else -> context.getString(R.string.setup_status_not_connected) to Brand.faint
@@ -174,12 +176,26 @@ fun SetupScreen(
         else config.update { it.copy(forceUnlockKeyCombo = false) }
     }
 
+    val profileSelector: @Composable () -> Unit = {
+        if (cfg.vin.isNotBlank()) {
+            var profile by remember(cfg.vin) { mutableStateOf(ble.wireProfileFor(cfg.vin)) }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(stringResource(R.string.setup_x_bluetooth))
+                Switch(checked = profile == DkWireProfile.ZEEKR_X, onCheckedChange = { selected ->
+                    profile = if (selected) DkWireProfile.ZEEKR_X else DkWireProfile.MODERN
+                    ble.selectWireProfile(cfg.vin, profile)
+                })
+            }
+        }
+    }
     if (Brand.isStudio) {
         StudioKeyPage(
             StudioKeyState(
                 ready = ready, busy = busy, owner = owner, step = prov.step, provMessage = prov.message, keyLine = keyLine,
                 link = when {
-                    connected -> StudioKeyLink.CONNECTED
+                    sessionReady -> StudioKeyLink.CONNECTED
+                    connected -> StudioKeyLink.CONNECTING
                     connecting -> StudioKeyLink.CONNECTING
                     bleState == DkBleManager.State.ERROR -> StudioKeyLink.ERROR
                     else -> StudioKeyLink.OFF
@@ -205,6 +221,7 @@ fun SetupScreen(
                 onShortcut = { setShortcut(it) },
             ),
             // #42: zones (e.g. Home) where approach-unlock / walk-away-lock are suppressed.
+            profileSelector = profileSelector,
             zones = { ProximityExclusionSection(config, sentryAutoArm) },
             carSide = { CarSidePassiveEntry(provisioning, config, calib, cfg, enabled = !calibState.busy) },
         )
@@ -245,6 +262,8 @@ fun SetupScreen(
                 PrimaryButton(if (busy) stringResource(R.string.setup_provisioning) else stringResource(R.string.setup_setup_key_btn), Modifier.fillMaxWidth(), enabled = !busy) { provision() }
             }
         }
+
+        profileSelector()
 
         // At the car — a small connect/disconnect control. Lock/unlock lives on the Vehicle
         // tab (the key just needs to be connected); no big buttons here.

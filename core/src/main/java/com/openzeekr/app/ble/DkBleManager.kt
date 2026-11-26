@@ -139,7 +139,13 @@ class DkBleManager(base: Context) : DkTransport {
         private val prefs = appContext.getSharedPreferences("dk_cert_pins", Context.MODE_PRIVATE)
         override fun get(vin: String): String? = prefs.getString(vin, null)
         override fun put(vin: String, fingerprint: String) { prefs.edit().putString(vin, fingerprint).apply() }
-        override fun remove(vin: String) { prefs.edit().remove(vin).apply() }
+        override fun getCertificate(vin: String): ByteArray? = prefs.getString("cert_$vin", null)?.let {
+            runCatching { android.util.Base64.decode(it, android.util.Base64.NO_WRAP) }.getOrNull()
+        }
+        override fun putCertificate(vin: String, der: ByteArray) {
+            prefs.edit().putString("cert_$vin", android.util.Base64.encodeToString(der, android.util.Base64.NO_WRAP)).apply()
+        }
+        override fun remove(vin: String) { prefs.edit().remove(vin).remove("cert_$vin").apply() }
         override fun clear() { prefs.edit().clear().apply() }
     }
 
@@ -149,8 +155,19 @@ class DkBleManager(base: Context) : DkTransport {
     /** Forget all vehicle-cert pins (key removed). */
     fun clearCertPins() = certPins.clear()
 
+    private val wireProfiles by lazy { appContext.getSharedPreferences("dk_wire_profiles", Context.MODE_PRIVATE) }
+
+    fun wireProfileFor(vin: String): DkWireProfile =
+        DkWireProfile.fromId(wireProfiles.getString(vin, null).orEmpty())
+
+    fun selectWireProfile(vin: String, profile: DkWireProfile) {
+        if (vin.isBlank() || wireProfileFor(vin) == profile) return
+        wireProfiles.edit().putString(vin, profile.id).apply()
+        if (credential?.vin == vin) disconnect()
+    }
+
     /** Single stable session so Deps/controllers capture it once; needs a credential to establish(). */
-    val session: DkSession by lazy { RealDkSession(this, { credential }, certPins = certPins) }
+    val session: DkSession by lazy { RealDkSession(this, { credential }, certPins = certPins, profileProvider = ::wireProfileFor) }
 
     /** Provide provisioned key material (from cloud provisioning / import). */
     fun setCredential(cred: DkCredential) { credential = cred }

@@ -13,14 +13,16 @@ import java.util.concurrent.atomic.AtomicInteger
  * control/RPA/status frames (see [DkProtocol.isEncrypted]). This codec only does
  * framing + CRC; encryption is applied by the session before [encode].
  */
-data class DkFrame(val cmdId: Int, val instType: Int, val body: ByteArray) {
+data class DkFrame(val cmdId: Int, val instType: Int, val body: ByteArray, val version: Byte = DkProtocol.VER_ZEEKR) {
 
     /** Serialize to on-wire bytes with header + CRC-16/ARC trailer. */
     fun encode(): ByteArray {
+        require(DkWireProfile.supports(version)) { "Unsupported DK header version" }
         val total = DkProtocol.HEADER_LEN + body.size + DkProtocol.CRC_LEN
+        require(total <= 8192) { "DK frame too large" }
         val buf = ByteArray(total)
         buf[0] = DkProtocol.MAGIC
-        buf[1] = DkProtocol.VER_ZEEKR
+        buf[1] = version
         buf[2] = ((total ushr 8) and 0xFF).toByte()
         buf[3] = (total and 0xFF).toByte()
         buf[4] = ((cmdId ushr 8) and 0xFF).toByte()
@@ -34,9 +36,9 @@ data class DkFrame(val cmdId: Int, val instType: Int, val body: ByteArray) {
     }
 
     override fun equals(other: Any?) =
-        other is DkFrame && cmdId == other.cmdId && instType == other.instType && body.contentEquals(other.body)
+        other is DkFrame && cmdId == other.cmdId && instType == other.instType && version == other.version && body.contentEquals(other.body)
 
-    override fun hashCode() = (cmdId * 31 + instType) * 31 + body.contentHashCode()
+    override fun hashCode() = ((cmdId * 31 + instType) * 31 + version) * 31 + body.contentHashCode()
 
     companion object {
         /**
@@ -47,6 +49,7 @@ data class DkFrame(val cmdId: Int, val instType: Int, val body: ByteArray) {
             if (buf.size < DkProtocol.HEADER_LEN + DkProtocol.CRC_LEN)
                 throw DkFrameException("frame too short: ${buf.size}")
             if (buf[0] != DkProtocol.MAGIC) throw DkFrameException("bad magic ${buf[0]}")
+            if (!DkWireProfile.supports(buf[1])) throw DkFrameException("unsupported DK header version")
             val len = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
             if (len != buf.size) throw DkFrameException("length $len != actual ${buf.size}")
             val gotCrc = ((buf[len - 2].toInt() and 0xFF) shl 8) or (buf[len - 1].toInt() and 0xFF)
@@ -56,7 +59,7 @@ data class DkFrame(val cmdId: Int, val instType: Int, val body: ByteArray) {
             val cmdId = ((buf[4].toInt() and 0xFF) shl 8) or (buf[5].toInt() and 0xFF)
             val instType = buf[6].toInt() and 0xFF
             val body = buf.copyOfRange(DkProtocol.HEADER_LEN, len - DkProtocol.CRC_LEN)
-            return DkFrame(cmdId, instType, body)
+            return DkFrame(cmdId, instType, body, buf[1])
         }
     }
 }

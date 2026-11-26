@@ -122,6 +122,7 @@ internal class StudioKeyActions(
 internal fun StudioKeyPage(
     s: StudioKeyState,
     a: StudioKeyActions,
+    profileSelector: @Composable () -> Unit,
     zones: @Composable () -> Unit,
     carSide: @Composable () -> Unit,
 ) {
@@ -129,6 +130,7 @@ internal fun StudioKeyPage(
         StudioPageHeader(stringResource(R.string.nav_tab_key), stringResource(R.string.setup_studio_subtitle)) { KeyStatusPill(s) }
 
         if (s.ready && !s.busy) KeyActiveCard(s, a) else KeyProvisionCard(s, a)
+        profileSelector()
         if (s.ready) KeyLinkCard(s, a)
 
         StudioGroupLabel(stringResource(R.string.setup_passive_entry))

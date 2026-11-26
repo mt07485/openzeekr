@@ -16,35 +16,46 @@ package com.openzeekr.app.ble
 class DkReassembler {
     private var buf = ByteArray(0)
     private var expected = -1
+    private var nextFragment = 1
+    private var totalFragments = -1
 
     /** Feed one GATT notification; returns a complete frame's bytes when ready, else null. */
     fun feed(chunk: ByteArray): ByteArray? {
         if (chunk.isEmpty()) return null
-        if (buf.isEmpty()) {
+        val startsFrame = chunk.size >= 4 && chunk[0] == DkProtocol.MAGIC && DkWireProfile.supports(chunk[1])
+        if (startsFrame || buf.isEmpty()) {
             // must be a frame start
-            if (chunk.size >= 2 && chunk[0] == DkProtocol.MAGIC && chunk[1] == DkProtocol.VER_ZEEKR) {
-                if (chunk.size < 4) { buf = chunk.copyOf(); expected = -1; return null }
+            if (startsFrame) {
+                reset()
                 expected = ((chunk[2].toInt() and 0xFF) shl 8) or (chunk[3].toInt() and 0xFF)
+                if (expected !in 9..8192) { reset(); return null }
                 buf = chunk.copyOf()
             } else {
                 // stray continuation with no active frame — ignore
                 return null
             }
         } else {
-            // continuation: strip 4-byte fragIdx/total header if present
-            val slice = if (chunk.size > 4) chunk.copyOfRange(4, chunk.size) else ByteArray(0)
+            if (chunk.size <= 4) { reset(); return null }
+            val index = ((chunk[0].toInt() and 0xff) shl 8) or (chunk[1].toInt() and 0xff)
+            val total = ((chunk[2].toInt() and 0xff) shl 8) or (chunk[3].toInt() and 0xff)
+            if (index != nextFragment || total !in index..8192 || (totalFragments >= 0 && total != totalFragments)) {
+                reset(); return null
+            }
+            totalFragments = total
+            nextFragment++
+            val slice = chunk.copyOfRange(4, chunk.size)
             buf += slice
-            if (expected < 0 && buf.size >= 4)
-                expected = ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
+            if ((index == total) != (buf.size == expected)) { reset(); return null }
         }
-        return if (expected in 1..buf.size) {
+        if (buf.size > expected) { reset(); return null }
+        return if (expected == buf.size) {
             val frame = buf.copyOfRange(0, expected)
-            buf = ByteArray(0); expected = -1
+            reset()
             frame
         } else null
     }
 
-    fun reset() { buf = ByteArray(0); expected = -1 }
+    fun reset() { buf = ByteArray(0); expected = -1; nextFragment = 1; totalFragments = -1 }
 }
 
 object DkFragmenter {

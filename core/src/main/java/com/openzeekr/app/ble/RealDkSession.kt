@@ -53,12 +53,14 @@ class RealDkSession(
      *  first pair - binding the session to this specific car so a fake/relay car with any genuine
      *  Geely cert can't complete the handshake and harvest the key. Null = CA+validity check only. */
     private val certPins: DkTrust.VehicleCertPinStore? = null,
+    private val profileProvider: (String) -> DkWireProfile = { DkWireProfile.MODERN },
 ) : DkSession {
 
     override var isEstablished: Boolean = false
         private set
 
     private var cryptoReady = false
+    private var wireProfile = DkWireProfile.MODERN
     private lateinit var sKey: ByteArray   // 16
     private lateinit var iv: ByteArray     // 12
     private lateinit var ephemeral: KeyPair
@@ -85,9 +87,6 @@ class RealDkSession(
     @Volatile private var lastAuth182Ms = 0L
     @Volatile private var lastAuth121Ms = 0L
 
-    // How long [control] waits for the optional 0x0112 result after the 0x0111 receipt ack.
-    private val RESULT_WINDOW_MS = 600L
-
     // DEBUG: when set (during [probeControl]), every decrypted inbound frame is also handed here so
     // the probe can log exactly what the car sends back (opcode + body). Null in normal operation.
     @Volatile private var probeSink: ((Int, ByteArray) -> Unit)? = null
@@ -105,6 +104,8 @@ class RealDkSession(
             ?: throw IllegalStateException("no DK credential provisioned (enrol + key-info first)")
         DkPayload.resetSeq()
         cryptoReady = false
+        wireProfile = profileProvider(cred.vin)
+        Logx.d("dk", "handshake profile=${wireProfile.id}")
 
         // 0) PAIRING EPOCH — 0x0101 CONNECT_CONFIRM -> 0x0102 DK_STATUS (AES-128-CBC
         //    under connectKey = VIN ⊕ hex(broadcastRnd)). The 0x0102 carries an errCode
@@ -120,19 +121,8 @@ class RealDkSession(
                 "no broadcastRnd from advertisement — scan the car (don't connect by MAC) so the " +
                 "0x0101 connectKey can be derived")
         val connectKey = DkCrypto.deriveConnectKey(cred.vin, rnd)
-        Logx.d("dk", "handshake 0/5 connect-confirm (0x0101) rnd=${hexOf(rnd)} …")
-        // Handshake diagnostics: dump the fields that go into CONNECT_CONFIRM so a "car never replies"
-        // report (silence on 0x0102) can be triaged - an empty/zero field points to a provisioning gap,
-        // and the VIN confirms the connectKey is derived from the right car. Sensitive, but the BLE log
-        // is encrypted on copy, and this only emits when BLE logging is on.
-        Logx.d("dk", "handshake diag: vin=${cred.vin} dkId=${hexOf(cred.dkIdBytes)} phoneId=${hexOf(cred.phoneId8)} " +
-            "phoneType=${hexOf(cred.phoneType3)} bigCalibHash=${hexOf(cred.bigCalibHash4)} " +
-            "smallCalibHash=${hexOf(cred.smallCalibHash4)} coefSmall=${cred.coefSmall.size}B coefBig=${cred.coefBig.size}B")
-        // Dump the actual coef bytes so we can tell a REAL per-phone coef from a degenerate/FFFF fallback
-        // (a prime suspect for the car rejecting the self-cal finalize at position 4). Not a secret - it's
-        // RF calibration for this phone/car - and the BLE log is encrypted on copy.
-        Logx.d("dk", "coefSmall=${hexOf(cred.coefSmall)}")
-        Logx.d("dk", "coefBig=${hexOf(cred.coefBig)}")
+        Logx.d("dk", "handshake 0/5 connect-confirm (0x0101) random=${rnd.size}B …")
+        Logx.d("dk", "handshake identity: keyId=${cred.dkIdBytes.size}B phoneId=${cred.phoneId8.size}B")
         // The car's DK module can answer 0x100c EEC_busy ("BNCM Busy") when it's momentarily
         // occupied (waking, or tearing down a stale session). Stock (n0/g) does NOT abort on
         // this: it keeps the BLE link, logs "EEC_busy Wait 2.5s ReStart", waits 0x9c4=2500ms
@@ -191,34 +181,24 @@ class RealDkSession(
                 else " (unexpected)"))
         }
 
-        // A reconnect (0x1012) skips the cert exchange and goes straight to the factor
-        // exchange. We can't reach it until first-pair works, so fail explicitly for now.
-        if (!firstPair) throw IllegalStateException(
-            "DK reconnect (0x1012 authenticated) flow not implemented yet — expected first-pair (0x1011)")
-
-        // 1) mutual cert exchange (cleartext during pairing)
-        Logx.d("dk", "handshake 1/5 cert exchange …")
-        runCatching {
-            val c = parseCert(cred.dkCertDer)
-            Logx.d("dk", "our leaf cert: subj='${c.subjectX500Principal.name}' iss='${c.issuerX500Principal.name}' " +
-                "serial=${c.serialNumber.toString(16)} sig=${c.sigAlgName} der=${cred.dkCertDer.size}B")
-            Logx.d("dk", "our cert DER head=${hexOf(cred.dkCertDer.copyOfRange(0, minOf(48, cred.dkCertDer.size)))}")
-        }.onFailure { Logx.w("dk", "our cert parse failed (sending anyway): ${it.message} der=${cred.dkCertDer.size}B " +
-            "head=${hexOf(cred.dkCertDer.copyOfRange(0, minOf(32, cred.dkCertDer.size)))}") }
-        val carCertBody = exchange(DkProtocol.CMD_A2V_SEND_APP_CERT, cred.dkCertDer,
-            DkProtocol.CMD_V2A_SEND_VEHICLE_CERT)
-        val carCert = parseCert(afterHeader(carCertBody))
-        Logx.d("dk", "handshake 1/5 vehicle cert: ${carCert.subjectX500Principal.name.take(64)}")
-        // Authenticate the CAR before we ever release our digital key (0x010b): the vehicle cert must
-        // be Geely-issued AND valid AND (when a pin store is wired) the SAME cert this car presented at
-        // first pair. Stops a fake/relay car - even one holding a genuine Geely cert - from completing
-        // the session and harvesting the key. Throws -> handshake aborts before any key material.
-        // A NEW pin is not written here (the cert is cleartext and replayable); see commitPin below.
-        val carCertFp: String? = if (certPins != null) {
-            DkTrust.requireTrustedAndPinMatches(carCert, cred.vin, certPins)
+        // A verified public vehicle certificate is needed again on authenticated reconnects.
+        val carCert = if (firstPair) {
+            Logx.d("dk", "handshake 1/5 cert exchange")
+            val reply = exchange(DkProtocol.CMD_A2V_SEND_APP_CERT, cred.dkCertDer,
+                DkProtocol.CMD_V2A_SEND_VEHICLE_CERT)
+            parseCert(afterHeader(reply))
         } else {
-            DkTrust.requireGeelyVehicleCert(carCert); null
+            check(wireProfile == DkWireProfile.ZEEKR_X) { "Authenticated reconnect requires a supported vehicle profile" }
+            check(certPins?.get(cred.vin) != null) { "No trusted vehicle pin for reconnect" }
+            val cached = certPins?.getCertificate(cred.vin)
+                ?: error("Vehicle is already paired but its verified certificate is unavailable on this install")
+            parseCert(cached)
         }
+        // The certificate may come from a cleartext exchange or our reconnect cache. Neither proves
+        // possession: check trust/existing pin now, then commit a new pin/cache only after the factor
+        // signature verifies below, before releasing the digital key.
+        val carCertFp = certPins?.let { DkTrust.requireTrustedAndPinMatches(carCert, cred.vin, it) }
+        if (certPins == null) DkTrust.requireGeelyVehicleCert(carCert)
 
         // 2) ephemeral factor + signature  (sign over nSeq||ts||factor; cleartext)
         Logx.d("dk", "handshake 2/5 send factor+sig …")
@@ -238,6 +218,7 @@ class RealDkSession(
         // The car has now proven it holds carCert's private key (factor signature verified), so it
         // is safe to pin on first use. Still before SEND_DKEY.
         if (certPins != null && carCertFp != null) DkTrust.commitPin(carCertFp, cred.vin, certPins)
+        if (firstPair && wireProfile == DkWireProfile.ZEEKR_X) certPins?.putCertificate(cred.vin, carCert.encoded)
         cryptoReady = true
         Logx.d("dk", "handshake 3/5 session keys derived (GCM ready)")
         // NOTE: the AES session key (sKey/iv) and the raw digitalKey are NEVER logged - dumping them
@@ -246,22 +227,20 @@ class RealDkSession(
 
         // 4) register the digital key (GCM) + confirm
         Logx.d("dk", "handshake 4/5 send digital key …")
-        runCatching {
-            exchange(DkProtocol.CMD_A2V_SEND_DKEY, cred.digitalKey, DkProtocol.CMD_V2A_DK_VERIFY_STATUS)
-        }.onFailure { Logx.w("dk", "SEND_DKEY: ${it.message}") }
+        val keyStatus = exchange(DkProtocol.CMD_A2V_SEND_DKEY, cred.digitalKey,
+            DkProtocol.CMD_V2A_DK_VERIFY_STATUS)
+        val keyError = if (keyStatus.size >= 8)
+            ((keyStatus[6].toInt() and 0xff) shl 8) or (keyStatus[7].toInt() and 0xff) else -1
+        check(keyError == 0x1000) { "Vehicle rejected digital key (status=0x%04x)".format(keyError) }
 
-        // NOTE: the 0x0137 PAIRING_REQ "replay" that used to sit here was REMOVED. It was based on a
-        //   misread Frida hook (stock READS getPairData(), it never GATT-writes 0x0137). The REAL step
-        //   stock does for in-cabin localization is BLE-ADVERTISE a fixed positioning beacon (started at
-        //   the end of establish, below) - captured live 2026-09-24. Position 4 needs the advert, not a
-        //   0x0137 frame.
-
-        // 5) coef upload on channel 2 (plaintext) — optional (RPA/approach only)
-        Logx.d("dk", "handshake 5/5 coef upload …")
-        runCatching {
-            exchange(DkProtocol.CMD_A2V_SMALL_CALIBRATION_DATA, cred.coefSmall,
-                DkProtocol.CMD_V2A_SMALL_CALIBRATION_DATA_RESP)
-        }.onFailure { Logx.w("dk", "coef upload: ${it.message}") }
+        // The legacy handshake does not upload the newer calibration coefficients.
+        if (wireProfile == DkWireProfile.MODERN) {
+            Logx.d("dk", "handshake 5/5 coef upload")
+            runCatching {
+                exchange(DkProtocol.CMD_A2V_SMALL_CALIBRATION_DATA, cred.coefSmall,
+                    DkProtocol.CMD_V2A_SMALL_CALIBRATION_DATA_RESP)
+            }.onFailure { Logx.w("dk", "coef upload: ${it.message}") }
+        }
 
         isEstablished = true
         establishedAtMs = System.currentTimeMillis(); lastVerifiedMs = establishedAtMs
@@ -288,7 +267,7 @@ class RealDkSession(
         }
         val err = if (status.size >= 8) ((status[6].toInt() and 0xFF) shl 8) or (status[7].toInt() and 0xFF) else null
         Logx.d("dk", "handshake 0/5 DK_STATUS (initState=$initState) errCode=${err?.let { "0x%04x".format(it) } ?: "?"} " +
-            "status=${hexOf(status)}")
+            "statusBytes=${status.size}")
         return err
     }
 
@@ -302,24 +281,10 @@ class RealDkSession(
      *       phoneType = mobileCode bytes, big/smallCalibHash = SHA256(coef*Param)[0:4].
      * [initState] 0 = verify existing bond, 1 = first-time init / create bond.
      */
-    private fun buildConfirmCodeNew(cred: DkCredential, rnd: ByteArray, initState: Int): ByteArray {
-        val nSeq = DkPayload.nextSeq(); val ts = DkPayload.timestamp()
-        val digest = DkCrypto.sha256(rnd)
-        val idx = digest[0].toInt() and 0x0f
-        val sha = digest.copyOfRange(idx, idx + 8)
-        return DkPayload.wrap(nSeq, ts,
-            byteArrayOf((initState and 0xFF).toByte()) +   // initState
-            cred.dkIdBytes +           // dkID = hexToBytes(bookId) (4B, e.g. 8000a6af) — NOT numeric dkId
-            sha +                      // sha (8B)
-            cred.phoneId8 +            // phoneId = deviceId[0:8]
-            cred.phoneType3 +          // phoneType(3) = mobileCode bytes (stock p0/n)
-            cred.bigCalibHash4 +       // bigCalibrationDataHash(4) = SHA256(coefBigParam)[0:4]
-            cred.smallCalibHash4 +     // smallCalibrationDataHash(4) = SHA256(coefSmallParam)[0:4]
-            ByteArray(4) +             // selfCalibrationDataHash(4) — no <vin>_SELF_CALIBRATION_HASH file on first pair
-            byteArrayOf(0))            // calibrationType(1) = getCalibrationMode(vin) default 0. (An experimental
-                                       //   0x01 in 0.1.6 fired on every connect; reverted to 0 with the 0x0137
-                                       //   change to return the handshake to the known-good 0.1.5 behavior.)
-    }
+    private fun buildConfirmCodeNew(cred: DkCredential, rnd: ByteArray, initState: Int): ByteArray =
+        wireProfile.confirmPayload(DkPayload.nextSeq(), DkPayload.timestamp(), initState,
+            cred.dkIdBytes, rnd, cred.phoneId8, cred.phoneType3,
+            cred.bigCalibHash4, cred.smallCalibHash4)
 
     private fun deriveSession(vfBody: ByteArray, carCert: X509Certificate) {
         require(vfBody.size >= 6 + 64 + 32) { "vehicle factor too short (${vfBody.size})" }
@@ -390,18 +355,23 @@ class RealDkSession(
             hexOf(afterHeader(body)))
     }
 
+    /** CMD_RECEIVED = nSeq(2) || timestamp(4) || status(2 BE), with no CAN data. */
+    private fun receiptStatus(body: ByteArray): Int? =
+        if (body.size == 8) ((body[6].toInt() and 0xFF) shl 8) or (body[7].toInt() and 0xFF) else null
+
     override suspend fun control(ctrl: Byte, timeoutMs: Long): ControlResult = controlExchange.withLock {
         if (!isEstablished || !cryptoReady) return ControlResult.WRITE_FAILED
         val recv = CompletableDeferred<ByteArray>()
-        val result = CompletableDeferred<ByteArray>()
         pending[DkProtocol.CMD_V2A_CMD_RECEIVED] = recv   // 0x0111
-        pending[DkProtocol.CMD_V2A_RESULT] = result       // 0x0112
+        // Modern vehicles can send a separate command result. On the X this opcode is a CAN push.
+        val modernResult = if (wireProfile == DkWireProfile.MODERN) CompletableDeferred<ByteArray>() else null
+        if (modernResult != null) pending[DkProtocol.CMD_V2A_RESULT] = modernResult
         return try {
             if (!send(DkProtocol.CMD_A2V_CONTROL, byteArrayOf(ctrl))) {
                 Logx.w("dk", "control 0x%02x: write failed".format(ctrl)); return ControlResult.WRITE_FAILED
             }
             val sentSeq = lastSentNSeq
-            // The car acks receipt with 0x0111; no 0x0111 => it never got the frame (wedged link).
+            // Only a well-formed, authenticated 0x0111 can complete this waiter.
             val recvBody = withTimeoutOrNull(timeoutMs) { recv.await() }
             if (recvBody == null) {
                 Logx.w("dk", "control 0x%02x: no 0x0111 within ${timeoutMs}ms -> NO_RESPONSE".format(ctrl))
@@ -412,21 +382,19 @@ class RealDkSession(
             }
             lastVerifiedMs = System.currentTimeMillis()
             Logx.d("dk", "control 0x%02x: 0x0111 ${receiptSummary(recvBody, sentSeq)}".format(ctrl))
-            // A 0x0112 result may follow; a non-zero errCode = the car rejected it. (Observed
-            // successful unlocks send only 0x0111, so absence of 0x0112 counts as CONFIRMED.)
-            val resBody = withTimeoutOrNull(RESULT_WINDOW_MS) { result.await() }
-            if (resBody != null) {
-                val err = if (resBody.size >= 8) ((resBody[6].toInt() and 0xFF) shl 8) or (resBody[7].toInt() and 0xFF) else 0
-                Logx.d("dk", "control 0x%02x: 0x0111 ok, 0x0112 err=0x%04x tail=%s".format(ctrl, err, hexOf(afterHeader(resBody))))
-                if (err != 0) ControlResult.REJECTED else ControlResult.CONFIRMED
+            if (modernResult == null) {
+                if (receiptStatus(recvBody) == 0x1000) ControlResult.CONFIRMED else ControlResult.REJECTED
             } else {
-                Logx.d("dk", "control 0x%02x: 0x0111 received (no 0x0112) -> CONFIRMED".format(ctrl))
-                ControlResult.CONFIRMED
+                val result = withTimeoutOrNull(600L) { modernResult.await() }
+                val rejected = result != null && result.size >= 8 &&
+                    (result[6] != 0.toByte() || result[7] != 0.toByte())
+                if (rejected) ControlResult.REJECTED else ControlResult.CONFIRMED
             }
         } catch (e: Exception) {
             Logx.w("dk", "control error: ${e.message}"); ControlResult.WRITE_FAILED
         } finally {
-            pending.remove(DkProtocol.CMD_V2A_CMD_RECEIVED); pending.remove(DkProtocol.CMD_V2A_RESULT)
+            pending.remove(DkProtocol.CMD_V2A_CMD_RECEIVED)
+            if (modernResult != null) pending.remove(DkProtocol.CMD_V2A_RESULT)
         }
     }
 
@@ -434,7 +402,7 @@ class RealDkSession(
         if (!isEstablished || !cryptoReady) return "session not ready"
         val seen = java.util.Collections.synchronizedList(mutableListOf<String>())
         probeSink = { cmd, body ->
-            // body is nSeq(2)||ts(4)||tail — show the tail, which for a 0x0112 RESULT carries the errCode.
+            // body is nSeq(2)||ts(4)||tail; 0x0111 carries status, 0x0112 carries CAN data.
             val tail = if (body.size >= 6) body.copyOfRange(6, body.size) else body
             seen.add("${hex(cmd)}[${hexOf(tail).take(64)}]")
         }
@@ -638,9 +606,9 @@ class RealDkSession(
         // RPA frames append AES-CMAC(cmacKey, ts(4 BE) ‖ tail)[0:6] inside the GCM plaintext.
         val fullTail = if (DkProtocol.needsCmac(cmdId)) tail + DkCrypto.aesCmac6(cmacKey(), tsBytes(ts) + tail) else tail
         val plain = DkPayload.wrap(nSeq, ts, fullTail)
-        Logx.d("dkframe", "-> ${hex(cmdId)} plain(${plain.size})=${hexOf(plain)}")
+        Logx.d("dkframe", "-> ${hex(cmdId)} payload=${plain.size}B")
         val body = if (DkProtocol.isEncrypted(cmdId)) DkCrypto.gcmEncrypt(sKey, iv, plain) else plain
-        val frame = DkFrame(cmdId, instTypeFor(cmdId), body).encode()
+        val frame = DkFrame(cmdId, instTypeFor(cmdId), body, wireProfile.version).encode()
         return transport.write(cmdId, frame)
     }
 
@@ -674,11 +642,9 @@ class RealDkSession(
         val def = CompletableDeferred<ByteArray>()
         pending[expect] = def
         try {
-            // DIAG (frame-diff vs stock): log the exact plaintext we send, so we can byte-compare every
-            // handshake/calibration frame against a stock capture and find any clean-room divergence.
-            Logx.d("dkframe", "-> ${hex(cmdId)} plain(${plainBody.size})=${hexOf(plainBody)}")
+            Logx.d("dkframe", "-> ${hex(cmdId)} payload=${plainBody.size}B")
             val body = if (encrypt) DkCrypto.gcmEncrypt(sKey, iv, plainBody) else plainBody
-            val frame = DkFrame(cmdId, instTypeFor(cmdId), body).encode()
+            val frame = DkFrame(cmdId, instTypeFor(cmdId), body, wireProfile.version).encode()
             if (!transport.write(cmdId, frame)) throw IllegalStateException("write failed for cmd ${hex(cmdId)}")
             // Name the stalled step in the error so a tester's screenshot alone tells us WHERE the
             // handshake died (e.g. "sent 0x103, no 0x104" = cert exchange never came back).
@@ -694,11 +660,9 @@ class RealDkSession(
         val body = try {
             if (cryptoReady && DkProtocol.isEncrypted(cmdId)) DkCrypto.gcmDecrypt(sKey, iv, rawBody) else rawBody
         } catch (e: Exception) {
-            Logx.w("dk", "decrypt ${hex(cmdId)} failed: ${e.message} rawBody(${rawBody.size}B)=${hexOf(rawBody)}"); return
+            Logx.w("dk", "decrypt ${hex(cmdId)} failed: ${e.message} body=${rawBody.size}B"); return
         }
-        // DIAG (frame-diff vs stock): log every inbound frame's plaintext to byte-compare against a stock
-        // capture (esp. 0x0102 DK_STATUS, 0x010c DK_VERIFY, and whether/what 0x0138 the car sends us).
-        Logx.d("dkframe", "<- ${hex(cmdId)} plain(${body.size})=${hexOf(body)}")
+        Logx.d("dkframe", "<- ${hex(cmdId)} payload=${body.size}B")
         // DIAGNOSTIC: 0x182 is the car's BNCM ranging telemetry (its measurement of THIS phone). It is
         // fire-and-forget (no reply, like stock), but decrypting it with the session key shows what the
         // car actually measures per calibration position - to tell whether the in-cabin finalize fails
@@ -710,13 +674,26 @@ class RealDkSession(
         }
         // Diagnostic tap (active only during a probeControl window): see every frame the car returns.
         probeSink?.invoke(cmdId, body)
+        // Ignore malformed receipts without consuming the waiter. Ping deliberately accepts a
+        // valid 0x1040 (unsupported command) as liveness; control interprets the status separately.
+        if (wireProfile == DkWireProfile.ZEEKR_X && cmdId == DkProtocol.CMD_V2A_CMD_RECEIVED && receiptStatus(body) == null) {
+            Logx.w("dk", "ignoring malformed 0x0111 receipt (${body.size}B)")
+            return
+        }
+        // Both vehicle-status opcodes carry a base header followed by CAN bytes.
+        val xStatus = wireProfile == DkWireProfile.ZEEKR_X && cmdId == DkProtocol.CMD_V2A_VEHICLE_STATUS
+        if ((xStatus || cmdId == DkProtocol.CMD_V2A_VSTATUS_SYNC) && body.size <= 6) {
+            Logx.w("dk", "ignoring malformed ${hex(cmdId)} status (${body.size}B)")
+            return
+        }
         // Transport parity: the car sends its CON-type pushes/responses expecting a plaintext 0xFFFE ACK
-        // that echoes the frame's own nSeq+ts. Stock ACKs 0x0121 (status), 0x0193 (calib loc rsp) and
+        // that echoes the frame's own nSeq+ts. Stock ACKs 0x0112/0x0121 (status), 0x0193 (calib loc rsp) and
         // 0x0194 (calib table) - full BLE capture 2026-09-23. Fire it HERE, before the pending completion
         // below returns early for awaited frames (0x0193): without the ACK the car stalls and never emits
         // the 0x0194 table (this is a real gap in our calibration flow, not just cosmetic parity).
         if (cmdId == DkProtocol.CMD_V2A_VSTATUS_SYNC && cryptoReady) lastAuth121Ms = System.currentTimeMillis()
-        if (cmdId == DkProtocol.CMD_V2A_VSTATUS_SYNC ||
+        if (xStatus ||
+            cmdId == DkProtocol.CMD_V2A_VSTATUS_SYNC ||
             cmdId == DkProtocol.CMD_V2A_CALIBRATION_LOC_RSP ||
             cmdId == DkProtocol.CMD_V2A_RECEIVE_CALIBRATION ||
             // 0x0138 PAIRING_RESP: the car issues this ONLY on a bonded link, right before it will accept
@@ -741,13 +718,13 @@ class RealDkSession(
             pending[failFor.first]?.completeExceptionally(IllegalStateException(failFor.second))
             return
         }
-        // (0x0121 VSTATUS_SYNC and the calib CON responses are ACKed above, before the pending return.)
-        // unsolicited (status / RPA challenge / result): hand the tail (after nSeq||ts) to the app
+        // Vehicle status and the calib CON responses are ACKed above, before the pending return.
+        // Unsolicited status / RPA challenge: hand the tail (after nSeq||ts) to the app.
         val tail = if (body.size >= 6) body.copyOfRange(6, body.size) else body
         appHandler?.invoke(cmdId, tail)
     }
 
-    /** Send the plaintext transport ACK for a car->phone CON push (stock acks 0x0121, 0x0193, 0x0194).
+    /** Send the plaintext transport ACK for a car->phone CON push (including 0x0112/0x0121 status).
      *  Body = nSeq(2) ts(4) ackedCmdId(2) status(2=0x1000); instType=INST_ACK; NOT GCM; ch1-write.
      *  CRITICAL: stock ECHOES the acked frame's OWN nSeq+ts (verified in the full BLE capture:
      *  0x0193 nSeq=0001 ts=6ab3d534 -> ack fffe04 0001 6ab3d534 0193 1000), not a fresh seq. Pass the
@@ -761,7 +738,7 @@ class RealDkSession(
             0x10, 0x00,   // status 0x1000 = OK, as stock sends
         )
         val plain = nSeqTs + tail                    // plaintext (0xFFFE is not in the GCM set)
-        val frame = DkFrame(DkProtocol.CMD_A2V_ACK, DkProtocol.INST_ACK, plain).encode()
+        val frame = DkFrame(DkProtocol.CMD_A2V_ACK, DkProtocol.INST_ACK, plain, wireProfile.version).encode()
         transport.write(DkProtocol.CMD_A2V_ACK, frame)
     }
 

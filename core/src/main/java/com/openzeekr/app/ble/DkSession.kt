@@ -26,21 +26,18 @@ interface DkSession {
     suspend fun sendFrame(cmd: Int, payload: ByteArray): Boolean
 
     /**
-     * Send a `0x0110 CMD_A2V_CONTROL` sub-command and READ THE CAR'S ANSWER (unlike [sendFrame],
-     * which only reports whether the GATT write left the phone). The car replies `0x0111` (received)
-     * and may follow with `0x0112` (result). Maps to:
-     *  - [ControlResult.WRITE_FAILED] — the frame couldn't even be written (dead/wedged GATT),
-     *  - [ControlResult.NO_RESPONSE]  — written but no `0x0111` within [timeoutMs] (car didn't get it),
-     *  - [ControlResult.REJECTED]     — `0x0112` came back with a non-zero error code,
-     *  - [ControlResult.CONFIRMED]    — the car acknowledged the command.
+     * Send a control and wait for an authenticated receipt. On the X, the receipt contains
+     * the acceptance status and 0x0112 is independent vehicle status. Other profiles keep
+     * their optional result wait. CONFIRMED means the request was accepted.
      */
     suspend fun control(ctrl: Byte, timeoutMs: Long): ControlResult = ControlResult.WRITE_FAILED
 
     /**
      * Non-actuating SESSION liveness probe: send `0x0110` with a sub-opcode the car answers but never
-     * acts on, and return true only if a `0x0111` that DECRYPTS UNDER THIS SESSION'S GCM KEY comes back
+     * acts on, and return true only if a well-formed `0x0111` that DECRYPTS UNDER THIS SESSION'S GCM KEY comes back
      * within [timeoutMs]. That proves the car still holds this session and processed our frame - the
-     * exact path an unlock takes. Unrelated pushes (0x0121 status, 0x0182 ranging) do NOT count.
+     * exact path an unlock takes. Its intentional `0x1040` unsupported-command status proves liveness.
+     * Unrelated pushes (0x0112/0x0121 status, 0x0182 ranging) do NOT count.
      */
     suspend fun ping(timeoutMs: Long): Boolean
 
