@@ -346,7 +346,7 @@ class DkProvisioning(
             if (st == 3 || st == 5) { Logx.d("provision", "car sync confirmed (dkStatus=$st)"); return }
             kotlinx.coroutines.delay(2000)
         }
-        Logx.w("provision", "loop-key-status timed out (last dkStatus=$last) — vehicle may not be synced; BLE may 0x0105")
+        Logx.w("provision", "Key sync unconfirmed when polling timed out (last dkStatus=$last). Continuing to Bluetooth pairing.")
     }
 
     /**

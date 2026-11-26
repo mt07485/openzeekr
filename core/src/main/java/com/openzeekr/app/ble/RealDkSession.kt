@@ -123,6 +123,14 @@ class RealDkSession(
         val connectKey = DkCrypto.deriveConnectKey(cred.vin, rnd)
         Logx.d("dk", "handshake 0/5 connect-confirm (0x0101) random=${rnd.size}B …")
         Logx.d("dk", "handshake identity: keyId=${cred.dkIdBytes.size}B phoneId=${cred.phoneId8.size}B")
+        if (wireProfile == DkWireProfile.ZEEKR_X) {
+            fun calibrationState(bytes: ByteArray) = when {
+                bytes.isEmpty() -> "empty"
+                bytes.all { it == 0xff.toByte() } -> "placeholder"
+                else -> "present"
+            }
+            Logx.d("dk", "X calibration: small=${calibrationState(cred.coefSmall)}, big=${calibrationState(cred.coefBig)}")
+        }
         // The car's DK module can answer 0x100c EEC_busy ("BNCM Busy") when it's momentarily
         // occupied (waking, or tearing down a stale session). Stock (n0/g) does NOT abort on
         // this: it keeps the BLE link, logs "EEC_busy Wait 2.5s ReStart", waits 0x9c4=2500ms
@@ -144,9 +152,8 @@ class RealDkSession(
                 // bogus "no 0x0102 after 3 tries" stall or the obfuscated "... was cancelled" error.
                 if (e is kotlinx.coroutines.CancellationException || e is DkLinkDropped) throw e
                 if (++stallTries > 3) throw IllegalStateException(
-                    "car received CONNECT_CONFIRM (0x0101) but sent NO 0x0102 reply after $stallTries tries - " +
-                    "it could not validate our confirm. Likely: wrong VIN-derived key, the digital key is not " +
-                    "registered on THIS car, or an unsupported confirm-code version for this model.", e)
+                    "No DK_STATUS (0x0102) reply after $stallTries connection attempts. " +
+                    "Check the vehicle profile and whether provisioning reported that the key synced.", e)
                 Logx.d("dk", "handshake 0/5 no 0x0102 (stall #$stallTries) - re-send CONNECT_CONFIRM")
                 delay(1200)
                 continue
