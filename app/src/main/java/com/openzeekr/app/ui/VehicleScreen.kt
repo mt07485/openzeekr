@@ -189,7 +189,12 @@ fun VehicleScreen(deps: Deps, snackbar: (String) -> Unit, modifier: Modifier = M
     val windowLabel = when { windowsVenting -> stringResource(R.string.vehicle_label_vent); windowsOpen -> stringResource(R.string.vehicle_label_open); else -> stringResource(R.string.vehicle_label_windows) }
     val windowTint = if (windowsVenting) Brand.accent else Brand.energy
 
-    val locked = safety?.centralLockingStatus?.let { it == "1" } ?: true
+    val reportedLocked = safety?.reportedLocked
+    val lockReport = stringResource(when (reportedLocked) {
+        true -> R.string.vehicle_status_locked
+        false -> R.string.vehicle_status_unlocked
+        null -> R.string.ota_unknown
+    })
     val charging = elec?.chargingActive == true
     val plugged = elec?.pluggedIn == true
     val socStr = elec?.stateOfCharge?.takeIf { it.isNotBlank() } ?: elec?.chargeLevel
@@ -217,11 +222,11 @@ fun VehicleScreen(deps: Deps, snackbar: (String) -> Unit, modifier: Modifier = M
     // On success also kick a spaced status-refresh burst so the on-screen state (lock/windows/charge/
     // climate…) catches up once the car applies the command, instead of lagging to the next routine
     // poll. Deduped inside the holder: overlapping commands replace the in-flight burst.
-    fun fire(label: String, block: suspend () -> CallResult<*>) {
+    fun fire(label: String, successText: Int = R.string.vehicle_cmd_ok, block: suspend () -> CallResult<*>) {
         snackbar(ctx.getString(R.string.vehicle_cmd_progress, label))
         scope.launch {
             when (val r = block()) {
-                is CallResult.Ok -> { snackbar(ctx.getString(R.string.vehicle_cmd_ok, label)); deps.vehicleState.refreshAfterCommand() }
+                is CallResult.Ok -> { snackbar(ctx.getString(successText, label)); deps.vehicleState.refreshAfterCommand() }
                 is CallResult.Err -> snackbar(ctx.getString(R.string.vehicle_cmd_fail, label, r.message))
             }
         }
@@ -241,9 +246,10 @@ fun VehicleScreen(deps: Deps, snackbar: (String) -> Unit, modifier: Modifier = M
     var lockBusy by remember { mutableStateOf(false) }
     // BLE-first (confirmed) then cloud fallback, via the shared dispatcher.
     fun door(lockIt: Boolean) {
+        if (lockBusy) return
         val n = if (lockIt) ctx.getString(R.string.vehicle_lock) else ctx.getString(R.string.vehicle_unlock)
         lockBusy = true
-        fire(n) { try { deps.vehicleControl.send(if (lockIt) Command.LOCK else Command.UNLOCK) } finally { lockBusy = false } }
+        fire(n, R.string.vehicle_door_request_accepted) { try { deps.vehicleControl.send(if (lockIt) Command.LOCK else Command.UNLOCK) } finally { lockBusy = false } }
     }
 
     // What the rendered hero car shows. The pack's camera looks at the car's RIGHT-hand side ("near"). Which
@@ -304,7 +310,7 @@ fun VehicleScreen(deps: Deps, snackbar: (String) -> Unit, modifier: Modifier = M
                     soc = soc,
                     range = rangeStr?.let { s -> s.toDoubleOrNull()?.let { Units.distance(it, cfg.distanceUnit) } ?: ctx.getString(R.string.vehicle_range_km, s) },
                     avgConsumption = elec?.avgConsumption?.let { fmt1(it) },
-                    locked = locked, lockBusy = lockBusy, charging = charging, plugged = plugged, powerKw = powerKw,
+                    lockReport = lockReport, lockBusy = lockBusy, charging = charging, plugged = plugged, powerKw = powerKw,
                     phases = elec?.chargePhases, timeToFullMin = elec?.timeToFullyCharged,
                     chargeAmps = wholeOrNull(elec?.dcChargePileIAct) ?: wholeOrNull(elec?.chargeIAct),
                     chargeVolts = wholeOrNull(elec?.dcChargePileUAct) ?: wholeOrNull(elec?.chargeUAct),
@@ -325,7 +331,7 @@ fun VehicleScreen(deps: Deps, snackbar: (String) -> Unit, modifier: Modifier = M
                     dataUsedGb = traffic?.usage?.toFloatOrNull(), dataTotalGb = traffic?.total?.toFloatOrNull(), dataLeftGb = traffic?.remain?.toFloatOrNull(),
                 ),
                 StudioHomeActions(
-                    onLockToggle = { door(!locked) },
+                    onLock = { door(true) }, onUnlock = { door(false) },
                     onClimate = { showClimate = true },
                     onCharge = { showCharge = true },
                     onWindows = { showWindows = true },
@@ -355,7 +361,7 @@ fun VehicleScreen(deps: Deps, snackbar: (String) -> Unit, modifier: Modifier = M
             speedUnit = heroSpeedUnit, loading = info == null)
 
         Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 14.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-            StatItem(stringResource(R.string.vehicle_stat_central_lock), if (locked) stringResource(R.string.vehicle_status_locked) else stringResource(R.string.vehicle_status_unlocked), if (locked) Brand.good else Brand.energy, Modifier.weight(1f))
+            StatItem(stringResource(R.string.vehicle_last_lock_report), lockReport, Brand.muted, Modifier.weight(1f))
             StatItem(stringResource(R.string.vehicle_stat_battery), soc?.let { ctx.getString(R.string.vehicle_pct, fmt(it)) } ?: dash, MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
             StatItem(stringResource(R.string.vehicle_stat_range), rangeStr?.let { s -> s.toDoubleOrNull()?.let { Units.distance(it, cfg.distanceUnit) } ?: ctx.getString(R.string.vehicle_range_km, s) } ?: dash, MaterialTheme.colorScheme.onSurface, Modifier.weight(1f))
             // Live average energy consumption (ElectricStatusVo.averPowerConsumption); unit is the
@@ -373,8 +379,10 @@ fun VehicleScreen(deps: Deps, snackbar: (String) -> Unit, modifier: Modifier = M
             // deps.vehicleControl (BLE-first, cloud fallback). Trunk is ALWAYS shown; its sheet offers
             // Open/Close on a powered tailgate, else latch unlock/lock, and reflects live state.
             val tiles = buildList<@Composable RowScope.() -> Unit> {
-                add { Ctl(if (locked) Icons.Filled.Lock else Icons.Filled.LockOpen, if (locked) stringResource(R.string.vehicle_status_locked) else stringResource(R.string.vehicle_status_unlocked),
-                    tint = if (locked) Brand.good else Brand.energy, active = true, modifier = Modifier.weight(1f)) { door(!locked) } }
+                add { Ctl(Icons.Filled.Lock, stringResource(R.string.vehicle_lock), Brand.good,
+                    active = true, modifier = Modifier.weight(1f), enabled = !lockBusy) { door(true) } }
+                add { Ctl(Icons.Filled.LockOpen, stringResource(R.string.vehicle_unlock), Brand.energy,
+                    active = true, modifier = Modifier.weight(1f), enabled = !lockBusy) { door(false) } }
                 add { Ctl(climateIcon, stringResource(R.string.vehicle_climate), tint = climateTint, active = acOn, modifier = Modifier.weight(1f)) { showClimate = true } }
                 // Always open the sheet — charge limit, battery pre-conditioning (a PRE-charge action)
                 // and the charge-port control all live there, so it must be reachable when unplugged too.
@@ -606,8 +614,8 @@ private fun StatItem(label: String, value: String, color: Color, modifier: Modif
 
 @Composable
 private fun Ctl(icon: ImageVector, label: String, tint: Color = MaterialTheme.colorScheme.onSurface,
-                active: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Column(modifier.clickable(onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally,
+                active: Boolean = false, modifier: Modifier = Modifier, enabled: Boolean = true, onClick: () -> Unit) {
+    Column(modifier.clickable(enabled = enabled, onClick = onClick), horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.size(60.dp).clip(CircleShape)
             .background(if (active) tint.copy(alpha = .16f) else Brand.surface2)

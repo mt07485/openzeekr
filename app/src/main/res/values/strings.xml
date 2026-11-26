@@ -960,4 +960,6 @@
     <string name="sched_join_dot" translatable="false">"  ·  "</string>
     <string name="settings_clip_ccc">CCC pairing</string>
     <string name="settings_clip_config">OpenZeekr config</string>
+    <string name="vehicle_last_lock_report" tools:ignore="MissingTranslation">Last lock report</string>
+    <string name="vehicle_door_request_accepted" tools:ignore="MissingTranslation">%1$s request accepted</string>
 </resources>

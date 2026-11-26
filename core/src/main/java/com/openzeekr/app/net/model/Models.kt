@@ -1360,7 +1360,14 @@ data class DrivingSafetyStatusVo(
     val engineHoodOpenStatus: String? = null,
     val trunkOpenStatus: String? = null,
     val trunkLockStatus: String? = null,
-)
+) {
+    val reportedLocked: Boolean?
+        get() = when (centralLockingStatus) {
+            "1" -> true
+            "0" -> false
+            else -> null
+        }
+}
 
 /** Climate + windows + sunroof. */
 @Serializable

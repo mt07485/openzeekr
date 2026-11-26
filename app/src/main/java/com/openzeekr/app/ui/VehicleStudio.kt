@@ -87,7 +87,6 @@ import androidx.compose.ui.unit.sp
 import com.openzeekr.app.R
 import com.openzeekr.app.config.Units
 import com.openzeekr.app.ui.theme.Brand
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -114,7 +113,7 @@ internal class StudioHomeState(
     /** Range, already in the user's unit, or null when the car reports none. */
     val range: String?,
     val avgConsumption: String?,
-    val locked: Boolean,
+    val lockReport: String,
     /** A lock or unlock command is on its way and has not come back yet. */
     val lockBusy: Boolean,
     val charging: Boolean,
@@ -157,7 +156,8 @@ internal class StudioHomeState(
 )
 
 internal class StudioHomeActions(
-    val onLockToggle: () -> Unit,
+    val onLock: () -> Unit,
+    val onUnlock: () -> Unit,
     val onClimate: () -> Unit,
     val onCharge: () -> Unit,
     val onWindows: () -> Unit,
@@ -175,7 +175,9 @@ internal fun StudioHome(s: StudioHomeState, a: StudioHomeActions) {
     val dot = stringResource(R.string.vehicle_join_dot)
     Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         StudioHeroCard(s, a.onChargeLimit)
-        SlideToLock(s.locked, s.lockBusy, a.onLockToggle)
+        Text(stringResource(R.string.vehicle_last_lock_report) + " \u00b7 " + s.lockReport, color = Brand.muted)
+        DoorSlider(unlock = false, busy = s.lockBusy, onAction = a.onLock)
+        DoorSlider(unlock = true, busy = s.lockBusy, onAction = a.onUnlock)
 
         // Large tiles: one per control that opens a page or acts on the car. Built as a list and laid out two
         // to a row, so a control a car does not have simply drops out and an odd one takes the full width.
@@ -523,51 +525,40 @@ internal fun ChargeLimitBar(
 
 // ------------------------------------------------------------------------------------------ slide to lock
 
-/**
- * Lock / unlock by dragging the thumb to the far end, so a stray tap in a pocket cannot open the car. The thumb
- * shows a spinner from the moment the command goes out until the car reports the new state (or a timeout).
- * Screen readers get it as a switch with a normal activate action.
- */
 @Composable
-private fun SlideToLock(locked: Boolean, busy: Boolean, onToggle: () -> Unit) {
-    // The spinner ([pending]) stays until the car reports the new state; a new slide is refused only while the
-    // command itself is still out ([busy]), so a failed command can be retried at once.
-    val commandOut by rememberUpdatedState(busy)
-    val shape = RoundedCornerShape(32.dp)
-    // Locked: an ink slab on the light ground, a quiet raised panel on the dark one (a white slab there glares).
+private fun DoorSlider(unlock: Boolean, busy: Boolean, onAction: () -> Unit) {
     val dark = Brand.isDark
-    val track = when { !locked -> Brand.tint(Brand.energy); dark -> Brand.surface2; else -> Brand.strong }
-    val on = if (locked && !dark) Brand.onStrong else Brand.text
-    val edge = when { !locked -> Brand.energy; dark -> Brand.line; else -> Color.Transparent }
-    val thumb = when { !locked -> Brand.energy; dark -> Brand.good; else -> Brand.lockThumb }
-    val onThumb = when { !locked -> Brand.onEnergy; dark -> Brand.onGood; else -> Brand.onLockThumb }
+    val track = when { unlock -> Brand.tint(Brand.energy); dark -> Brand.surface2; else -> Brand.strong }
+    val on = if (!unlock && !dark) Brand.onStrong else Brand.text
+    val edge = when { unlock -> Brand.energy; dark -> Brand.line; else -> Color.Transparent }
+    val thumb = when { unlock -> Brand.energy; dark -> Brand.good; else -> Brand.lockThumb }
+    val onThumb = when { unlock -> Brand.onEnergy; dark -> Brand.onGood; else -> Brand.onLockThumb }
     val density = LocalDensity.current
     val thumbPx = with(density) { 54.dp.toPx() }
     val padPx = with(density) { 5.dp.toPx() }
     var widthPx by remember { mutableIntStateOf(0) }
     val travel = (widthPx - thumbPx - 2 * padPx).coerceAtLeast(1f)
     val drag = remember { Animatable(0f) }
-    var pending by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val commandOut by rememberUpdatedState(busy)
+    val submit by rememberUpdatedState(onAction)
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
-    LaunchedEffect(locked) { pending = false; drag.snapTo(0f) }
-    LaunchedEffect(pending) { if (pending) { delay(12_000); pending = false } }
-    val cd = stringResource(if (locked) R.string.vehicle_lock_slider_cd_locked else R.string.vehicle_lock_slider_cd_unlocked)
-    val actionLabel = stringResource(if (locked) R.string.vehicle_unlock else R.string.vehicle_lock)
+    val shape = RoundedCornerShape(32.dp)
+    val actionLabel = stringResource(if (unlock) R.string.vehicle_unlock else R.string.vehicle_lock)
 
     Box(
         Modifier.fillMaxWidth().height(64.dp).clip(shape).background(track)
             .border(1.dp, edge, shape)
             .onSizeChanged { widthPx = it.width }
             .semantics(mergeDescendants = true) {
-                role = Role.Switch
-                contentDescription = cd
-                onClick(actionLabel) { if (!commandOut) { pending = true; onToggle() }; true }
+                role = Role.Button
+                contentDescription = actionLabel
+                onClick(actionLabel) { if (!commandOut) { submit() }; true }
             }
-            .pointerInput(locked, travel, rtl) {
+            .pointerInput(unlock, travel, rtl) {
                 detectHorizontalDragGestures(
                     onDragEnd = {
-                        if (drag.value >= travel * 0.72f && !commandOut) { pending = true; onToggle() }
+                        if (drag.value >= travel * 0.72f && !commandOut) { submit() }
                         scope.launch { drag.animateTo(0f) }
                     },
                     onDragCancel = { scope.launch { drag.animateTo(0f) } },
@@ -583,10 +574,10 @@ private fun SlideToLock(locked: Boolean, busy: Boolean, onToggle: () -> Unit) {
             Modifier.fillMaxSize().padding(start = 71.dp, end = 20.dp).alpha(1f - progress * 0.85f),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Text(stringResource(if (locked) R.string.vehicle_status_locked else R.string.vehicle_status_unlocked),
+            Text(actionLabel,
                 fontFamily = Brand.display, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = on, maxLines = 1, softWrap = false)
             // The hint takes what is left and gives way first when space is short.
-            Text(stringResource(if (locked) R.string.vehicle_slide_to_unlock else R.string.vehicle_slide_to_lock),
+            Text(stringResource(if (unlock) R.string.vehicle_slide_to_unlock else R.string.vehicle_slide_to_lock),
                 fontSize = 13.sp, color = on.copy(alpha = 0.72f), maxLines = 1, overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.End, modifier = Modifier.weight(1f))
             Row {
@@ -595,7 +586,7 @@ private fun SlideToLock(locked: Boolean, busy: Boolean, onToggle: () -> Unit) {
                         modifier = Modifier.width(11.dp).height(20.dp))
                 }
             }
-            Icon(if (locked) Icons.Filled.LockOpen else Icons.Filled.Lock, null, tint = on.copy(alpha = 0.55f),
+            Icon(if (unlock) Icons.Filled.LockOpen else Icons.Filled.Lock, null, tint = on.copy(alpha = 0.55f),
                 modifier = Modifier.padding(start = 6.dp).size(20.dp))
         }
         Box(
@@ -604,8 +595,8 @@ private fun SlideToLock(locked: Boolean, busy: Boolean, onToggle: () -> Unit) {
                 .size(54.dp).clip(CircleShape).background(thumb),
             contentAlignment = Alignment.Center,
         ) {
-            if (pending) CircularProgressIndicator(Modifier.size(22.dp), color = onThumb, strokeWidth = 2.5.dp)
-            else Icon(if (locked) Icons.Filled.Lock else Icons.Filled.LockOpen, null, tint = onThumb, modifier = Modifier.size(24.dp))
+            if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = onThumb, strokeWidth = 2.5.dp)
+            else Icon(if (unlock) Icons.Filled.LockOpen else Icons.Filled.Lock, null, tint = onThumb, modifier = Modifier.size(24.dp))
         }
     }
 }
